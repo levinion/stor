@@ -177,11 +177,6 @@ fn execute_one(action: &Action, target_dir: &Path) -> Result<()> {
         Action::RemoveEmptyDir(p) => {
             // Safety invariant: never remove the target dir itself or
             // anything outside it; only ever remove an empty directory.
-            assert!(
-                p != target_dir && p.starts_with(target_dir),
-                "RemoveEmptyDir path must be strictly inside target dir: {}",
-                p.display()
-            );
             if p == target_dir || !p.starts_with(target_dir) {
                 return Err(anyhow!(
                     "refusing to remove dir outside target: {}",
@@ -214,11 +209,6 @@ fn execute_one(action: &Action, target_dir: &Path) -> Result<()> {
         }
         Action::RemoveOverwrite(p) => {
             // Safety invariant: strictly inside the target directory.
-            assert!(
-                p != target_dir && p.starts_with(target_dir),
-                "RemoveOverwrite path must be strictly inside target dir: {}",
-                p.display()
-            );
             if p == target_dir || !p.starts_with(target_dir) {
                 return Err(anyhow!(
                     "refusing to overwrite outside target: {}",

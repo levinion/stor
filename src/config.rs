@@ -1,5 +1,6 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use colored::Colorize;
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use log::info;
 use std::path::{Path, PathBuf};
 
@@ -8,12 +9,41 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     pub ignore: Vec<String>,
     pub no_folding: Vec<String>,
+    /// Compiled form of `ignore`, built once in `load` (skipped by serde;
+    /// empty for configs read fragment-by-fragment or built by hand).
+    #[serde(skip)]
+    pub ignore_set: GlobSet,
+}
+
+/// Compile ignore patterns into a `GlobSet`.
+///
+/// Patterns without a `/` that do not start with `**/` additionally get a
+/// `**/<pattern>` registration so basename-style patterns like `*.tmp`
+/// match at any depth, preserving the previous matching semantics.
+/// An invalid glob pattern is an error.
+fn compile_ignore_set(patterns: &[String]) -> Result<GlobSet> {
+    let mut builder = GlobSetBuilder::new();
+    for pattern in patterns {
+        let mut candidates = vec![pattern.clone()];
+        if !pattern.contains('/') && !pattern.starts_with("**/") {
+            candidates.push(format!("**/{pattern}"));
+        }
+        for candidate in &candidates {
+            let glob = GlobBuilder::new(candidate)
+                .literal_separator(true)
+                .build()
+                .with_context(|| format!("invalid ignore pattern: {pattern}"))?;
+            builder.add(glob);
+        }
+    }
+    builder.build().context("failed to compile ignore patterns")
 }
 
 impl Config {
     /// Load global config (~/.config/stor/stor.toml) merged with the project
-    /// config (<module>/stor.toml) and CLI ignore patterns. The module's
-    /// own `stor.toml` is additionally excluded by `is_ignored`.
+    /// config (<module>/stor.toml) and CLI ignore patterns, compiling the
+    /// merged ignore patterns into a `GlobSet` (invalid glob => `Err`).
+    /// The module's own `stor.toml` is additionally excluded by `is_ignored`.
     pub fn load(module: &Path, cli_ignore: &[String]) -> Result<Self> {
         let global = Self::read(&global_config_path())?;
         let project = Self::read(&module.join("stor.toml"))?;
@@ -22,7 +52,12 @@ impl Config {
         ignore.extend(cli_ignore.iter().cloned());
         let mut no_folding = global.no_folding;
         no_folding.extend(project.no_folding);
-        Ok(Self { ignore, no_folding })
+        let ignore_set = compile_ignore_set(&ignore)?;
+        Ok(Self {
+            ignore,
+            no_folding,
+            ignore_set,
+        })
     }
 
     /// Backwards-compatible alias for [`Config::load`] with no CLI patterns.
@@ -47,27 +82,16 @@ impl Config {
         if rel == Path::new("stor.toml") {
             return true;
         }
-        // Match against the full relative path and against every trailing
-        // suffix of it, so a pattern like `*.tmp` also matches
-        // `sub/skip.tmp` (basename-style patterns work at any depth), while
-        // path patterns like `**/.cache` or `sub/*.tmp` keep working.
-        let parts: Vec<std::borrow::Cow<'_, str>> = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy())
-            .collect();
-        if parts.is_empty() {
-            let rel_str = rel.to_string_lossy();
-            return self
-                .ignore
-                .iter()
-                .any(|pattern| fast_glob::glob_match(pattern, &*rel_str));
+        if !self.ignore_set.is_empty() {
+            return self.ignore_set.is_match(rel);
         }
-        (0..parts.len()).any(|start| {
-            let suffix = parts[start..].join("/");
-            self.ignore
-                .iter()
-                .any(|pattern| fast_glob::glob_match(pattern, &*suffix))
-        })
+        // Fallback for configs built by hand (ignore list populated without
+        // going through `load`): compile on the fly. Invalid patterns
+        // simply do not match here; `load` is the validating entry point.
+        match compile_ignore_set(&self.ignore) {
+            Ok(set) => set.is_match(rel),
+            Err(_) => false,
+        }
     }
 
     pub fn should_not_fold(&self, rel: &Path, cli_no_folding: bool) -> bool {

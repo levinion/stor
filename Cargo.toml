@@ -8,12 +8,13 @@ anyhow = "1.0.104"
 clap = { version = "4.6.5", features = ["derive"] }
 colored = "3.1.1"
 env_logger = "0.11.11"
-fast-glob = "1.1.0"
+globset = "0.4"
 home = "0.5.12"
 inquire = "0.9.4"
 log = "0.4.33"
 serde = { version = "1.0.229", features = ["derive"] }
 toml = { version = "1.1.4" }
+walkdir = "2"
 
 [dev-dependencies]
 tempfile = "3"

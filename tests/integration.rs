@@ -443,6 +443,7 @@ fn should_not_fold_parent_of_listed_child() {
     let config = Config {
         ignore: vec![],
         no_folding: vec![".config/nvim".to_string()],
+        ..Default::default()
     };
     assert!(config.should_not_fold(Path::new(".config"), false));
     assert!(config.should_not_fold(Path::new(".config/nvim"), false));
@@ -919,4 +920,240 @@ fn copy_restow_replaces_copies() {
     let copied = sb.home.join("sub/data.txt");
     assert!(present(&copied) && !is_symlink(&copied));
     assert_eq!(fs::read_to_string(&copied).unwrap(), "v2");
+}
+
+#[test]
+fn scoped_prune_does_not_touch_unrelated_dirs() {
+    let sb = Sandbox::new();
+    let module = sb.module("mod");
+    // The module skeleton only declares .config/nvim.
+    sb.write(&module.join(".config/nvim/init.lua"), "init");
+
+    // Broken owned-looking links in places the module does not declare.
+    let unrelated = sb.home.join("unrelated_dir");
+    fs::create_dir_all(&unrelated).unwrap();
+    symlink(module.join("missing1"), unrelated.join("broken")).unwrap();
+    let other_app = sb.home.join(".config/other_app");
+    fs::create_dir_all(&other_app).unwrap();
+    symlink(module.join("missing2"), other_app.join("broken")).unwrap();
+
+    // In-scope landing-dir stale link for contrast, plus a healthy link.
+    fs::create_dir_all(sb.home.join(".config/nvim")).unwrap();
+    symlink(
+        module.join("missing3"),
+        sb.home.join(".config/nvim/stale.lua"),
+    )
+    .unwrap();
+    symlink(
+        module.join(".config/nvim/init.lua"),
+        sb.home.join(".config/nvim/init.lua"),
+    )
+    .unwrap();
+
+    let mut args: Vec<String> = vec!["-P".to_string()];
+    args.extend(sb.target_args(&module));
+    sb.stor_ok(&args);
+
+    assert!(
+        is_symlink(&unrelated.join("broken")),
+        "unrelated_dir must not be scanned by scoped prune"
+    );
+    assert_eq!(
+        read_link(&unrelated.join("broken")),
+        module.join("missing1")
+    );
+    assert!(
+        is_symlink(&other_app.join("broken")),
+        ".config/other_app (undeclared sibling) must not be scanned"
+    );
+    assert!(
+        !present(&sb.home.join(".config/nvim/stale.lua")),
+        "in-scope landing-dir broken link is pruned"
+    );
+    assert!(is_symlink(&sb.home.join(".config/nvim/init.lua")));
+}
+
+#[test]
+fn scoped_prune_hits_root_container_and_landing_depths() {
+    let sb = Sandbox::new();
+    let module = sb.module("mod");
+    // .config is a pure container (only the nvim subdir), .config/nvim is
+    // a landing directory.
+    sb.write(&module.join(".config/nvim/init.lua"), "init");
+    sb.write(&module.join(".gitconfig"), "gitconfig");
+
+    fs::create_dir_all(sb.home.join(".config/nvim/lua")).unwrap();
+    // Depth 1 (target root).
+    symlink(module.join("missing-gc"), sb.home.join(".gitconfig")).unwrap();
+    // Container (.config) depth 1: a stale folded-dir link.
+    symlink(
+        module.join("missing-fold"),
+        sb.home.join(".config/old_folded"),
+    )
+    .unwrap();
+    // Landing directory, deep.
+    symlink(
+        module.join("missing-lua"),
+        sb.home.join(".config/nvim/lua/old.lua"),
+    )
+    .unwrap();
+    symlink(
+        module.join(".config/nvim/init.lua"),
+        sb.home.join(".config/nvim/init.lua"),
+    )
+    .unwrap();
+
+    let mut args: Vec<String> = vec!["-P".to_string()];
+    args.extend(sb.target_args(&module));
+    sb.stor_ok(&args);
+
+    assert!(
+        !present(&sb.home.join(".gitconfig")),
+        "root depth-1 link pruned"
+    );
+    assert!(
+        !present(&sb.home.join(".config/old_folded")),
+        "container depth-1 link pruned"
+    );
+    assert!(
+        !present(&sb.home.join(".config/nvim/lua/old.lua")),
+        "deep landing-dir link pruned"
+    );
+    assert!(
+        !present(&sb.home.join(".config/nvim/lua")),
+        "emptied lua/ directory recycled"
+    );
+    assert!(is_symlink(&sb.home.join(".config/nvim/init.lua")));
+    assert!(sb.home.is_dir(), "target dir itself must survive prune");
+}
+
+#[test]
+fn invalid_glob_returns_error() {
+    let sb = Sandbox::new();
+    let module = sb.module("mod");
+    sb.write(&module.join("f.txt"), "x");
+    sb.write(&module.join("stor.toml"), "ignore = [\"[unclosed\"]\n");
+
+    // Directly through Config::load.
+    match Config::load(&module, &[]) {
+        Ok(_) => panic!("invalid glob in stor.toml must be an error"),
+        Err(e) => assert!(
+            format!("{e}").contains("[unclosed"),
+            "error should name the invalid pattern: {e}"
+        ),
+    }
+
+    // And through the binary (non-zero exit, nothing stowed).
+    let out = sb.stor(&sb.target_args(&module));
+    assert!(!out.status.success(), "invalid stor.toml glob must fail");
+    assert!(!present(&sb.home.join("f.txt")));
+
+    // Invalid CLI pattern likewise (fresh module without a bad stor.toml).
+    let module2 = sb.module("mod2");
+    sb.write(&module2.join("f.txt"), "y");
+    assert!(Config::load(&module2, &["[unclosed".to_string()]).is_err());
+    let mut args: Vec<String> = vec!["-I".to_string(), "[unclosed".to_string()];
+    args.extend(sb.target_args(&module2));
+    let out = sb.stor(&args);
+    assert!(!out.status.success(), "invalid -I glob must fail");
+    assert!(!present(&sb.home.join("f.txt")));
+}
+
+#[test]
+fn prune_permission_denied_warns_and_continues() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new();
+    let module = sb.module("mod");
+    sb.write(&module.join(".config/nvim/init.lua"), "init");
+    let secret = sb.home.join(".config/nvim/secret");
+    fs::create_dir_all(&secret).unwrap();
+    symlink(module.join("miss"), sb.home.join(".config/nvim/stale.lua")).unwrap();
+    symlink(module.join("miss2"), secret.join("hidden.lua")).unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&secret).is_ok() {
+        // Running as root: permissions do not restrict access; restore and
+        // skip the assertions that depend on denial.
+        let _ = fs::set_permissions(&secret, fs::Permissions::from_mode(0o755));
+        return;
+    }
+
+    let mut args: Vec<String> = vec!["-P".to_string()];
+    args.extend(sb.target_args(&module));
+    let out = sb.stor(&args);
+    // Restore before assertions (and so TempDir cleanup works).
+    let _ = fs::set_permissions(&secret, fs::Permissions::from_mode(0o755));
+
+    assert!(
+        out.status.success(),
+        "permission errors must not abort prune"
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        combined.contains("Permission denied") || combined.contains("permission"),
+        "warning expected: {combined}"
+    );
+    assert!(
+        !present(&sb.home.join(".config/nvim/stale.lua")),
+        "prune continues past the denied directory"
+    );
+    assert!(
+        present(&secret.join("hidden.lua")),
+        "unreadable directory contents are left alone"
+    );
+}
+
+#[test]
+fn exec_remove_guards_return_err_not_panic() {
+    let sb = Sandbox::new();
+    for action in [
+        stor::plan::Action::RemoveEmptyDir(sb.home.clone()),
+        stor::plan::Action::RemoveOverwrite(sb.home.clone()),
+        stor::plan::Action::RemoveEmptyDir(sb.root.join("outside-dir")),
+        stor::plan::Action::RemoveOverwrite(sb.root.join("../outside-file")),
+    ] {
+        let plan = stor::plan::Plan {
+            actions: vec![action],
+            warnings: vec![],
+        };
+        let result = stor::exec::execute(&plan, &sb.home, &Options::default());
+        assert!(result.is_err(), "out-of-target removal must return Err");
+    }
+    assert!(sb.home.is_dir(), "target dir must survive guarded removals");
+}
+
+#[test]
+fn scoped_prune_through_folded_link_never_touches_module() {
+    let sb = Sandbox::new();
+    let module = sb.module("mod");
+    sb.write(&module.join(".config/nvim/init.lua"), "init");
+    // A dangling symlink living *inside* the module itself.
+    symlink(
+        module.join("missing-target"),
+        module.join(".config/nvim/stale-link"),
+    )
+    .unwrap();
+    // Stowing folds home/.config -> module/.config.
+    sb.stor_ok(&sb.target_args(&module));
+    assert!(is_symlink(&sb.home.join(".config")));
+
+    let mut args: Vec<String> = vec!["-P".to_string()];
+    args.extend(sb.target_args(&module));
+    sb.stor_ok(&args);
+
+    assert!(
+        present(&module.join(".config/nvim/stale-link")),
+        "prune must not reach module files through the folded .config link"
+    );
+    assert!(
+        is_symlink(&sb.home.join(".config")),
+        "healthy folded link kept"
+    );
+    assert_eq!(
+        fs::read_to_string(sb.home.join(".config/nvim/init.lua")).unwrap(),
+        "init"
+    );
 }

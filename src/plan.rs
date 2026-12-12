@@ -4,6 +4,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
 };
+use walkdir::WalkDir;
 
 use crate::{
     Options,
@@ -92,36 +93,17 @@ impl<'a> StowPlanner<'a> {
         }
     }
 
-    fn dir_contains_ignored(&self, src_dir: &Path, rel: &Path) -> Result<bool> {
-        for entry in sorted_entries(src_dir)? {
-            let Some(name) = entry.file_name() else {
+    fn dir_has_ignored_descendant(&self, dir: &Path, rel: &Path) -> Result<bool> {
+        for entry in WalkDir::new(dir)
+            .follow_links(false)
+            .sort_by_file_name()
+            .min_depth(1)
+        {
+            let entry = entry?;
+            let Ok(child_rel) = entry.path().strip_prefix(dir) else {
                 continue;
             };
-            let rel_child = join_name(rel, name);
-            if self.config.is_ignored(&rel_child) {
-                return Ok(true);
-            }
-            if probe_source(&entry)? == SourceKind::Dir
-                && self.dir_contains_ignored(&entry, &rel_child)?
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    fn target_dir_contains_ignored(&self, dir: &Path, rel: &Path) -> Result<bool> {
-        for entry in sorted_entries(dir)? {
-            let Some(name) = entry.file_name() else {
-                continue;
-            };
-            let rel_child = join_name(rel, name);
-            if self.config.is_ignored(&rel_child) {
-                return Ok(true);
-            }
-            if probe_target(&entry)? == TargetKind::Dir
-                && self.target_dir_contains_ignored(&entry, &rel_child)?
-            {
+            if self.config.is_ignored(&rel.join(child_rel)) {
                 return Ok(true);
             }
         }
@@ -195,7 +177,7 @@ impl<'a> StowPlanner<'a> {
     fn plan_missing_dir(&mut self, src: &Path, rel: &Path, dst: &Path) -> Result<()> {
         let foldable = !self.opts.copy
             && !self.config.should_not_fold(rel, self.opts.no_folding)
-            && !self.dir_contains_ignored(src, rel)?;
+            && !self.dir_has_ignored_descendant(src, rel)?;
         if foldable {
             self.plan.actions.push(Action::Symlink {
                 src: src.to_path_buf(),
@@ -425,7 +407,7 @@ impl<'a> StowPlanner<'a> {
                     });
                     if self.opts.copy
                         || self.config.should_not_fold(rel, self.opts.no_folding)
-                        || self.target_dir_contains_ignored(dst, rel)?
+                        || self.dir_has_ignored_descendant(dst, rel)?
                     {
                         self.plan.actions.push(Action::CreateDir(dst.to_path_buf()));
                         self.plan_adopted_children(dst, src, dst, rel)?;
@@ -736,54 +718,199 @@ pub fn plan_unstow(
 }
 
 // ---------------------------------------------------------------------------
-// prune planning
+// prune planning (scoped: only the target root's first level plus the
+// module's directory skeleton are ever scanned)
 // ---------------------------------------------------------------------------
+
+fn walk_error_message(err: &walkdir::Error) -> String {
+    let path = err
+        .path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "<unknown>".to_string());
+    format!("Skip: {path}: {err}")
+}
 
 struct PrunePlanner<'a> {
     module: &'a Path,
+    target_dir: &'a Path,
     config: &'a Config,
     plan: Plan,
     unlinked: HashSet<PathBuf>,
+    removed_dirs: HashSet<PathBuf>,
+}
+
+struct ModuleDir {
+    rel: PathBuf,
+    landing: bool,
 }
 
 impl<'a> PrunePlanner<'a> {
-    fn push_unlink(&mut self, p: PathBuf) {
+    fn warn(&mut self, msg: String) {
+        self.plan.warnings.push(msg);
+    }
+
+    fn push_unlink(&mut self, p: PathBuf) -> bool {
         if self.unlinked.insert(p.clone()) {
             self.plan.actions.push(Action::UnlinkSymlink(p));
+            true
+        } else {
+            false
         }
     }
 
-    /// Walk a real directory. Returns true if anything in this subtree was
-    /// (planned for) removal, so callers can clean up empty ancestors.
-    fn walk(&mut self, dir: &Path, rel: &Path) -> Result<bool> {
-        let mut removed_any = false;
-        for entry in sorted_entries(dir)? {
-            let Some(name) = entry.file_name() else {
-                continue;
-            };
-            let rel_child = join_name(rel, name);
-            if self.config.is_ignored(&rel_child) {
-                continue;
-            }
-            match probe_target(&entry)? {
-                TargetKind::Symlink {
-                    dest, broken: true, ..
-                } if is_owned_by_module(&entry, &dest, self.module) => {
-                    self.push_unlink(entry.clone());
-                    removed_any = true;
+    fn is_broken_owned(&self, path: &Path) -> bool {
+        matches!(
+            probe_target(path),
+            Ok(TargetKind::Symlink {
+                dest,
+                broken: true,
+                ..
+            }) if is_owned_by_module(path, &dest, self.module)
+        )
+    }
+
+    /// True when every current child of `p` is already planned for removal
+    /// (unlinked, or a directory planned for removal).
+    fn can_remove_dir(&self, p: &Path) -> bool {
+        match std::fs::read_dir(p) {
+            Ok(rd) => rd.into_iter().all(|entry| match entry {
+                Ok(en) => {
+                    let child = en.path();
+                    self.unlinked.contains(&child) || self.removed_dirs.contains(&child)
                 }
-                TargetKind::Dir => {
-                    if self.walk(&entry, &rel_child)? {
-                        self.plan.actions.push(Action::RemoveEmptyDir(entry));
-                        removed_any = true;
-                    }
-                }
-                // Real files, healthy symlinks (never recursed into), and
-                // missing entries are left alone.
-                _ => {}
+                Err(_) => false,
+            }),
+            Err(_) => false,
+        }
+    }
+
+    fn subtree_has_removal(&self, p: &Path) -> bool {
+        self.unlinked.iter().any(|u| u != p && u.starts_with(p))
+            || self.removed_dirs.iter().any(|d| d != p && d.starts_with(p))
+    }
+
+    fn maybe_remove_empty_dir(&mut self, p: &Path, removal_in_subtree: bool) -> bool {
+        if !removal_in_subtree || p == self.target_dir || self.removed_dirs.contains(p) {
+            return false;
+        }
+        if self.can_remove_dir(p) {
+            self.plan
+                .actions
+                .push(Action::RemoveEmptyDir(p.to_path_buf()));
+            self.removed_dirs.insert(p.to_path_buf());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// True when any component of `target_dir.join(rel)` is a symlink.
+    /// Such a subtree is reached through a folded (or foreign) link: its
+    /// entries are not independent target entries, and scanning it could
+    /// descend into the module or another external tree. The link itself
+    /// is handled by the depth-1 scan of its parent scope.
+    fn path_has_symlink_prefix(&self, rel: &Path) -> bool {
+        let mut cur = self.target_dir.to_path_buf();
+        for comp in rel.components() {
+            cur.push(comp.as_os_str());
+            match probe_target(&cur) {
+                Ok(TargetKind::Symlink { .. }) => return true,
+                Ok(_) => {}
+                Err(_) => return true,
             }
         }
-        Ok(removed_any)
+        false
+    }
+
+    /// Scan only the direct children of `dir`, unlinking broken symlinks
+    /// owned by this module. Returns true if any link was unlinked.
+    fn scan_depth1(&mut self, dir: &Path) -> bool {
+        let mut links: Vec<PathBuf> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+        for entry in WalkDir::new(dir)
+            .min_depth(1)
+            .max_depth(1)
+            .follow_links(false)
+            .sort_by_file_name()
+        {
+            match entry {
+                Err(e) => warnings.push(walk_error_message(&e)),
+                Ok(en) => {
+                    if !en.file_type().is_symlink() {
+                        continue;
+                    }
+                    let Ok(rel) = en.path().strip_prefix(self.target_dir) else {
+                        continue;
+                    };
+                    if self.config.is_ignored(rel) {
+                        continue;
+                    }
+                    links.push(en.path().to_path_buf());
+                }
+            }
+        }
+        self.plan.warnings.extend(warnings);
+        let mut any = false;
+        for link in links {
+            if self.is_broken_owned(&link) && self.push_unlink(link) {
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Container directory: depth-1 scan only, then recycle it if the
+    /// removals (here or in deeper scans) left it empty.
+    fn scan_container(&mut self, dst: &Path) {
+        let direct = self.scan_depth1(dst);
+        let removal = direct || self.subtree_has_removal(dst);
+        self.maybe_remove_empty_dir(dst, removal);
+    }
+
+    /// Landing directory: recursive scan, then bottom-up empty-dir removal.
+    fn scan_landing(&mut self, dst: &Path) {
+        let mut links: Vec<PathBuf> = Vec::new();
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+        let target_dir = self.target_dir;
+        let config = self.config;
+        for entry in WalkDir::new(dst)
+            .follow_links(false)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_entry(move |en| match en.path().strip_prefix(target_dir) {
+                Ok(rel) => !config.is_ignored(rel),
+                Err(_) => true,
+            })
+        {
+            match entry {
+                Err(e) => warnings.push(walk_error_message(&e)),
+                Ok(en) => {
+                    if en.file_type().is_symlink() {
+                        links.push(en.path().to_path_buf());
+                    } else if en.file_type().is_dir() {
+                        dirs.push(en.path().to_path_buf());
+                    }
+                }
+            }
+        }
+        self.plan.warnings.extend(warnings);
+        for link in links {
+            if self.is_broken_owned(&link) {
+                self.push_unlink(link);
+            }
+        }
+        // Bottom-up: deepest directories first.
+        dirs.sort_by(|a, b| {
+            b.components()
+                .count()
+                .cmp(&a.components().count())
+                .then_with(|| a.cmp(b))
+        });
+        for dir in dirs {
+            let removal = self.subtree_has_removal(&dir);
+            self.maybe_remove_empty_dir(&dir, removal);
+        }
     }
 }
 
@@ -791,12 +918,112 @@ pub fn plan_prune(module: &Path, target_dir: &Path, config: &Config) -> Result<P
     if probe_target(target_dir)? == TargetKind::Missing {
         return Ok(Plan::default());
     }
+
+    // Collect the module's directory skeleton (skipping ignored subtrees),
+    // classifying each directory as a plain container (only subdirectories)
+    // or a landing directory (has a direct file/symlink, or is a leaf).
+    let mut module_dirs: Vec<ModuleDir> = Vec::new();
+    let mut skeleton_warnings: Vec<String> = Vec::new();
+    let mut skeleton_dirs: Vec<PathBuf> = Vec::new();
+    for entry in WalkDir::new(module)
+        .follow_links(false)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|en| {
+            if en.depth() == 0 {
+                return true;
+            }
+            match en.path().strip_prefix(module) {
+                Ok(rel) => !config.is_ignored(rel),
+                Err(_) => true,
+            }
+        })
+    {
+        match entry {
+            Err(e) => skeleton_warnings.push(walk_error_message(&e)),
+            Ok(en) => {
+                if en.depth() > 0 && en.file_type().is_dir() {
+                    skeleton_dirs.push(en.path().to_path_buf());
+                }
+            }
+        }
+    }
+    for src_dir in skeleton_dirs {
+        let Ok(rel) = src_dir.strip_prefix(module) else {
+            continue;
+        };
+        let rel = rel.to_path_buf();
+        let mut has_direct_file = false;
+        let mut has_direct_subdir = false;
+        match sorted_entries(&src_dir) {
+            Ok(children) => {
+                for child in children {
+                    let Some(name) = child.file_name() else {
+                        continue;
+                    };
+                    if config.is_ignored(&join_name(&rel, name)) {
+                        continue;
+                    }
+                    match probe_source(&child) {
+                        Ok(SourceKind::Dir) => has_direct_subdir = true,
+                        Ok(_) => has_direct_file = true,
+                        Err(e) => skeleton_warnings.push(format!("Skip: {}: {e}", child.display())),
+                    }
+                }
+            }
+            Err(e) => {
+                skeleton_warnings.push(format!("Skip: {}: {e}", src_dir.display()));
+                continue;
+            }
+        }
+        module_dirs.push(ModuleDir {
+            rel,
+            landing: has_direct_file || !has_direct_subdir,
+        });
+    }
+    // Deepest directories first so empty ancestors can be recycled after
+    // their descendants.
+    module_dirs.sort_by(|a, b| {
+        b.rel
+            .components()
+            .count()
+            .cmp(&a.rel.components().count())
+            .then_with(|| a.rel.cmp(&b.rel))
+    });
+
     let mut planner = PrunePlanner {
         module,
+        target_dir,
         config,
         plan: Plan::default(),
         unlinked: HashSet::new(),
+        removed_dirs: HashSet::new(),
     };
-    planner.walk(target_dir, Path::new(""))?;
+    planner.plan.warnings.extend(skeleton_warnings);
+
+    // 1. Target root, depth 1 only.
+    let root = planner.target_dir;
+    planner.scan_depth1(root);
+
+    // 2. Module skeleton scopes.
+    for dir in &module_dirs {
+        if planner.path_has_symlink_prefix(&dir.rel) {
+            continue;
+        }
+        let dst = target_dir.join(&dir.rel);
+        match probe_target(&dst) {
+            Ok(TargetKind::Dir) => {}
+            Ok(_) => continue,
+            Err(e) => {
+                planner.warn(format!("Skip: {}: {e}", dst.display()));
+                continue;
+            }
+        }
+        if dir.landing {
+            planner.scan_landing(&dst);
+        } else {
+            planner.scan_container(&dst);
+        }
+    }
     Ok(planner.plan)
 }
