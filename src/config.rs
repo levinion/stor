@@ -2,7 +2,8 @@ use anyhow::{Context, Result};
 use colored::Colorize;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use log::info;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use vipera::{ArrayMerge, Vipera};
 
 #[derive(Debug, Default, Clone, serde::Deserialize)]
 #[serde(default)]
@@ -10,7 +11,7 @@ pub struct Config {
     pub ignore: Vec<String>,
     pub no_folding: Vec<String>,
     /// Compiled form of `ignore`, built once in `load` (skipped by serde;
-    /// empty for configs read fragment-by-fragment or built by hand).
+    /// empty for configs built by hand).
     #[serde(skip)]
     pub ignore_set: GlobSet,
 }
@@ -40,41 +41,33 @@ fn compile_ignore_set(patterns: &[String]) -> Result<GlobSet> {
 }
 
 impl Config {
-    /// Load global config (~/.config/stor/stor.toml) merged with the project
-    /// config (<module>/stor.toml) and CLI ignore patterns, compiling the
-    /// merged ignore patterns into a `GlobSet` (invalid glob => `Err`).
-    /// The module's own `stor.toml` is additionally excluded by `is_ignored`.
+    /// Load layered configuration via vipera: the global XDG config
+    /// (`$XDG_CONFIG_HOME/stor/stor.toml`, falling back to
+    /// `$HOME/.config/stor/stor.toml`) merged low-to-high with the project
+    /// config (`<module>/stor.toml`), with array fields appended across
+    /// layers. CLI ignore patterns are appended afterwards, then the merged
+    /// ignore patterns are compiled into a `GlobSet` (invalid glob =>
+    /// `Err`). The module's own `stor.toml` is additionally excluded by
+    /// `is_ignored`.
     pub fn load(module: &Path, cli_ignore: &[String]) -> Result<Self> {
-        let global = Self::read(&global_config_path())?;
-        let project = Self::read(&module.join("stor.toml"))?;
-        let mut ignore = global.ignore;
-        ignore.extend(project.ignore);
-        ignore.extend(cli_ignore.iter().cloned());
-        let mut no_folding = global.no_folding;
-        no_folding.extend(project.no_folding);
-        let ignore_set = compile_ignore_set(&ignore)?;
-        Ok(Self {
-            ignore,
-            no_folding,
-            ignore_set,
-        })
+        let loaded = Vipera::new()
+            .set_config_name("stor.toml")
+            .add_xdg_config_path("stor")
+            .add_config_path(module)
+            .array_merge(ArrayMerge::Append)
+            .load_merged_or_default::<Self>()?;
+        for path in &loaded.files {
+            info!("{}", format!("Found config: {}", path.display()).cyan());
+        }
+        let mut config = loaded.value;
+        config.ignore.extend(cli_ignore.iter().cloned());
+        config.ignore_set = compile_ignore_set(&config.ignore)?;
+        Ok(config)
     }
 
     /// Backwards-compatible alias for [`Config::load`] with no CLI patterns.
     pub fn from(module: &Path) -> Result<Self> {
         Self::load(module, &[])
-    }
-
-    fn read(path: &Path) -> Result<Self> {
-        // Use symlink_metadata-based check via is_file on the config file
-        // itself; a missing config is simply the default.
-        if path.is_file() {
-            info!("{}", format!("Found config: {}", path.display()).cyan());
-            let s = std::fs::read_to_string(path)?;
-            Ok(toml::from_str(&s)?)
-        } else {
-            Ok(Self::default())
-        }
     }
 
     pub fn is_ignored(&self, rel: &Path) -> bool {
@@ -109,17 +102,4 @@ impl Config {
             entry_path == rel || rel.starts_with(entry_path) || entry_path.starts_with(rel)
         })
     }
-}
-
-// follow XDG: use $XDG_CONFIG_HOME if set, otherwise ~/.config
-fn global_config_path() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            home::home_dir()
-                .map(|h| h.join(".config"))
-                .unwrap_or_else(|| PathBuf::from(".config"))
-        })
-        .join("stor/stor.toml")
 }
