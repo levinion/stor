@@ -4,12 +4,14 @@ on:
   push:
     tags:
       - 'v[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
   build:
+    if: github.event_name == 'push'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -206,7 +208,8 @@ jobs:
             git push origin main
           fi
 
-  publish-aur-bin:
+  publish-aur:
+    if: always() && (github.event_name == 'workflow_dispatch' || (needs.build.result == 'success' && needs.publish-release.result == 'success' && needs.sync-metadata.result == 'success'))
     needs: [build, publish-release, sync-metadata]
     runs-on: ubuntu-latest
     container:
@@ -264,19 +267,21 @@ jobs:
           printf '%s\n' 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' > "$SSH_DIR/known_hosts"
           export GIT_SSH_COMMAND="ssh -i $SSH_DIR/id_ed25519 -o IdentitiesOnly=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=$SSH_DIR/known_hosts -o StrictHostKeyChecking=yes"
           for pkg in stor stor-bin; do
+            PKGVER="$(sed -n 's/^pkgver=//p' "packaging/aur/${pkg}/PKGBUILD" | head -n1)"
             rm -rf "/tmp/aur-${pkg}"
             git clone "ssh://aur@aur.archlinux.org/${pkg}.git" "/tmp/aur-${pkg}"
             cp "packaging/aur/${pkg}/PKGBUILD" "/tmp/aur-${pkg}/PKGBUILD"
             cp "packaging/aur/${pkg}/.SRCINFO" "/tmp/aur-${pkg}/.SRCINFO"
-            cd "/tmp/aur-${pkg}"
-            git config user.name "levinion"
-            git config user.email "levinnion@gmail.com"
-            git add PKGBUILD .SRCINFO
-            if git diff --cached --quiet; then
-              echo "AUR metadata for ${pkg} is already current."
-            else
-              git commit -m "chore: release v${GITHUB_REF_NAME#v}"
-              git push origin HEAD:master
-            fi
-            cd /
+            (
+              cd "/tmp/aur-${pkg}"
+              git config user.name "levinion"
+              git config user.email "levinnion@gmail.com"
+              git add PKGBUILD .SRCINFO
+              if git diff --cached --quiet; then
+                echo "AUR metadata for ${pkg} is already current."
+              else
+                git commit -m "chore: release v${PKGVER}"
+                git push origin HEAD:master
+              fi
+            )
           done
