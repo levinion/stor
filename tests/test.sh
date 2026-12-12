@@ -242,10 +242,14 @@ test_delete_keeps_target_root() {
     stor -t "$t/home" "$t/mod"
     rm "$t/home/x.txt"                         # replace link with a real file
     echo "live" > "$t/home/x.txt"
+    # NOTE: behaviour corrected in the modular refactor — -D must never
+    # delete a real (non-symlink) file. The previous assertion expected the
+    # old buggy deletion of the user's real file; it now expects preservation.
     stor -D -t "$t/home" "$t/mod"
-    assert_absent "$t/home/x.txt"             # real file removed by -D
+    assert_file "$t/home/x.txt"               # real file preserved by -D
+    assert_content "$t/home/x.txt" "live"
     assert_dir "$t/home"                       # target dir itself survives
-    echo "    ok: -D never removes the target dir itself"
+    echo "    ok: -D never removes real files or the target dir itself"
 }
 
 # ---------------------------------------------------------------------------

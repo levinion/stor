@@ -102,6 +102,8 @@ make
 | `-v, --verbose` / `-q, --quiet` | change log verbosity |
 | `-I, --ignore <GLOB>` | ignore matching patterns (repeatable) |
 | `--adopt` | adopt existing files/dirs in the target into the module, then link/copy them back |
+| `--no-folding` | never fold directories into symlinks; create real directories instead |
+| `-P, --prune` | remove broken symlinks owned by the module from the target |
 | `-i, --interactive` | ask for confirmation before each action |
 | `-V, --version` | show version |
 
@@ -233,6 +235,8 @@ A `stor.toml` located in the root of a module configures that module and merges 
 
 ```toml
 ignore = ["**/.cache"]
+# Paths (or parents of paths) that must not be folded into a directory symlink:
+# no_folding = [".config/nvim"]
 ```
 
 The project `stor.toml` itself is never stowed. Patterns from `-I, --ignore` are applied on top of the config.

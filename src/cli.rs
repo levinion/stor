@@ -1,6 +1,6 @@
 use clap::Parser;
 
-#[derive(Parser, Default)]
+#[derive(Parser, Default, Debug, Clone)]
 pub struct Args {
     #[arg(
         short = 't',
@@ -32,6 +32,13 @@ pub struct Args {
     )]
     pub restow: bool,
     #[arg(
+        short = 'P',
+        long = "prune",
+        default_value_t = false,
+        help = "Remove broken symlinks owned by the module from the target"
+    )]
+    pub prune: bool,
+    #[arg(
         short = 'c',
         long = "copy",
         default_value_t = false,
@@ -51,6 +58,12 @@ pub struct Args {
         help = "Adopt existing files/dirs in the target into the module"
     )]
     pub adopt: bool,
+    #[arg(
+        long = "no-folding",
+        default_value_t = false,
+        help = "Do not fold directories into symlinks; create real directories"
+    )]
+    pub no_folding: bool,
     #[arg(
         short = 'V',
         long = "version",
