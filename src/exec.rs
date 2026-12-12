@@ -1,8 +1,10 @@
 use anyhow::{Context, Result, anyhow};
 use colored::Colorize;
-use inquire::Confirm;
 use log::{info, warn};
-use std::path::{Path, PathBuf};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use crate::{Options, plan::Action, plan::Plan};
 
@@ -28,10 +30,16 @@ fn describe(action: &Action) -> String {
 }
 
 fn confirm(message: &str) -> bool {
-    Confirm::new(message)
-        .with_default(true)
-        .prompt()
-        .unwrap_or(true)
+    print!("{message} [Y/n] ");
+    if std::io::stdout().flush().is_err() {
+        return false;
+    }
+    let mut line = String::new();
+    match std::io::stdin().read_line(&mut line) {
+        Ok(0) => false, // EOF: conservatively skip the action
+        Ok(_) => matches!(line.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes"),
+        Err(_) => false,
+    }
 }
 
 fn ensure_parent(dst: &Path) -> Result<()> {

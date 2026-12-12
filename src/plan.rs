@@ -727,7 +727,13 @@ fn walk_error_message(err: &walkdir::Error) -> String {
         .path()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "<unknown>".to_string());
-    format!("Skip: {path}: {err}")
+    // walkdir 3's Display omits the underlying io error detail (e.g.
+    // "Permission denied"); append it explicitly when available.
+    let mut msg = format!("Skip: {path}: {err}");
+    if let Some(io_err) = err.io_error() {
+        msg.push_str(&format!(": {io_err}"));
+    }
+    msg
 }
 
 struct PrunePlanner<'a> {

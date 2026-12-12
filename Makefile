@@ -6,7 +6,7 @@ build:
 	cargo build --release
 
 test:
-	bash tests/test.sh
+	cargo test
 
 uninstall:
 	sudo rm /usr/bin/stor
