@@ -10,7 +10,7 @@ __stor() {
   _arguments -s \
     {-V,--version}"[Show version of stor]" \
     {-h,--help}"[Show list of command-line options]" \
-    {-t,--target}"[Set target to DIR (default is \$HOME)]" \
+    {-t,--target}"[Set target to DIR (default is ..)]" \
     {-n,--simulate,--dry-run}"[Do not actually make any filesystem changes]" \
     {-D,--delete}"[Unstow the package names]" \
     {-R,--restow}"[Restow (like stow -D followed by stow)]" \

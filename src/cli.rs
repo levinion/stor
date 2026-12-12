@@ -5,7 +5,7 @@ pub struct Args {
     #[arg(
         short = 't',
         long = "target",
-        help = "Set target to DIR (default is $HOME)"
+        help = "Set target to DIR (default is ..)"
     )]
     pub target_dir: Option<String>,
     #[arg(

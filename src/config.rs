@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use colored::Colorize;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use log::info;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use vipera::{ArrayMerge, Vipera};
 
 #[derive(Debug, Default, Clone, serde::Deserialize)]
@@ -10,10 +10,34 @@ use vipera::{ArrayMerge, Vipera};
 pub struct Config {
     pub ignore: Vec<String>,
     pub no_folding: Vec<String>,
+    pub target: Option<String>,
     /// Compiled form of `ignore`, built once in `load` (skipped by serde;
     /// empty for configs built by hand).
     #[serde(skip)]
     pub ignore_set: GlobSet,
+}
+
+/// Resolve a configured target path to a normalized absolute path.
+///
+/// A leading `~` expands to the home directory (via `home::home_dir()`,
+/// erroring with context when it cannot be determined). Other paths are
+/// made absolute against the current working directory and normalized
+/// lexically (`.` / `..` resolved textually) without canonicalizing
+/// symlinks, so macOS `/var -> /private/var` lexical paths are preserved.
+pub fn resolve_target_path(raw: &Path) -> Result<PathBuf> {
+    let joined: PathBuf = if raw == Path::new("~") || raw.starts_with("~/") {
+        let home =
+            home::home_dir().context("cannot determine home directory to expand '~' in target")?;
+        match raw.strip_prefix("~") {
+            Ok(rest) if !rest.as_os_str().is_empty() => home.join(rest),
+            _ => home,
+        }
+    } else {
+        raw.to_path_buf()
+    };
+    let abs = std::path::absolute(&joined)
+        .with_context(|| format!("cannot absolutize target {}", joined.display()))?;
+    Ok(crate::probe::normalize_path(&abs))
 }
 
 /// Compile ignore patterns into a `GlobSet`.

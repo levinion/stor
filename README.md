@@ -11,7 +11,8 @@ stor -t $HOME path/to/module
 ## Quick start
 
 A *module* is a directory whose contents mirror paths relative to the target
-directory (by default `$HOME`). `stor` walks the module and creates symlinks in
+directory (by default `..`, the parent directory of the current working
+directory — just like GNU Stow). `stor` walks the module and creates symlinks in
 the target, preserving relative paths.
 
 Say your dotfiles repo looks like this:
@@ -26,12 +27,14 @@ dotfiles/
             └── init.lua
 ```
 
-Deploy everything to `$HOME` (assuming `~/.config` already exists, as it does
-on most machines):
+Deploy everything to `$HOME`. Assuming this repo lives directly under your
+home directory (and `~/.config` already exists, as it does on most
+machines), running stor from inside `dotfiles/` needs no `-t` flag — the
+default target `..` is exactly `~`:
 
 ```shell
 cd dotfiles
-stor -t $HOME git nvim
+stor git nvim
 ```
 
 ```
@@ -48,17 +51,15 @@ Result:
 └── .gitconfig    -> dotfiles/git/.gitconfig
 ```
 
-Since `$HOME` is the default target, the same thing can be written as:
+The default target is the parent directory of the current working directory
+(`..`), so the command above deploys to `~` only because `dotfiles/` sits
+directly under your home directory. When calling stor from elsewhere,
+specify the target explicitly (with `-t`, or via `target` in `stor.toml` —
+see [Config](#config)). Multiple modules, globs and full paths all work:
 
 ```shell
-stor git nvim
-```
-
-Multiple modules, globs and full paths all work:
-
-```shell
-stor modules/*/
-stor /path/to/dotfiles/git /path/to/dotfiles/nvim
+stor -t ~ modules/*/
+stor -t ~ /path/to/dotfiles/git /path/to/dotfiles/nvim
 ```
 
 > **Note:** `stor` links the *outermost* path that does not exist in the target
@@ -75,10 +76,20 @@ stor /path/to/dotfiles/git /path/to/dotfiles/nvim
 cargo install --git "https://github.com/levinion/stor"
 ```
 
-- AUR:
+- Homebrew:
 
 ```shell
-$AUR_HELPER -S stor
+brew tap levinion/stor https://github.com/levinion/stor
+brew install levinion/stor/stor
+```
+
+- AUR (`stor` builds from source, `stor-bin` is the prebuilt binary and
+  `stor-git` is the development version):
+
+```shell
+$AUR_HELPER -S stor        # source build
+$AUR_HELPER -S stor-bin    # prebuilt binary
+$AUR_HELPER -S stor-git    # development (git) version
 ```
 
 - Git:
@@ -93,7 +104,7 @@ make
 
 | Flag | Description |
 | --- | --- |
-| `-t, --target DIR` | target directory (defaults to `$HOME`) |
+| `-t, --target DIR` | target directory (defaults to `..`, the parent of the working directory) |
 | `-n, --simulate` | dry-run; print what would happen, change nothing |
 | `-D, --delete` | unstow: remove previously linked/copied items |
 | `-R, --restow` | unstow then stow again |
@@ -206,7 +217,8 @@ stor --adopt nvim
 ```
 
 The live files now live in the repo and are managed by `stor`. Works with the
-default `$HOME` target too; combine with `-c` to copy instead of linking.
+any target too — the default `..`, a `-t` directory, or `target` in
+`stor.toml`; combine with `-c` to copy instead of linking.
 
 ### Interactive mode
 
@@ -227,6 +239,8 @@ Stor can be configured with TOML files. Config is optional and all fields are op
 ```toml
 # Patterns to exclude from stor
 ignore = ["**/.git", "**/.DS_Store"]
+# Default target directory (see "Target directory" below)
+target = "~"
 ```
 
 ### Project config
@@ -237,6 +251,22 @@ A `stor.toml` located in the root of a module configures that module and merges 
 ignore = ["**/.cache"]
 # Paths (or parents of paths) that must not be folded into a directory symlink:
 # no_folding = [".config/nvim"]
+# target = "/path/to/target"
 ```
 
 The project `stor.toml` itself is never stowed. Patterns from `-I, --ignore` are applied on top of the config.
+
+### Target directory
+
+The `target` field sets the default target directory for a module. It
+follows this priority (highest first):
+
+1. `-t, --target` on the command line
+2. `target` in the module's `stor.toml`
+3. `target` in the global `~/.config/stor/stor.toml`
+4. `..` — the parent directory of the current working directory (like GNU Stow)
+
+A leading `~` expands to your home directory (`target = "~"` or
+`target = "~/sub"`); other relative paths are resolved against the current
+working directory. If you prefer the old behaviour of deploying to `$HOME`
+by default, put `target = "~"` in `~/.config/stor/stor.toml`.

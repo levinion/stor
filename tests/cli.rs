@@ -57,14 +57,39 @@ impl TestEnv {
     /// Run the binary with an isolated HOME/XDG_CONFIG_HOME unless the
     /// caller overrides them via `extra_env`.
     fn run(&self, args: &[&str], extra_env: &[(&str, &Path)]) -> Output {
+        self.run_inner(None, args, extra_env)
+    }
+
+    /// Like `run`, but with the child process working directory set.
+    fn run_at(&self, cwd: &Path, args: &[&str], extra_env: &[(&str, &Path)]) -> Output {
+        self.run_inner(Some(cwd), args, extra_env)
+    }
+
+    fn run_inner(&self, cwd: Option<&Path>, args: &[&str], extra_env: &[(&str, &Path)]) -> Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_stor"));
         cmd.args(args)
             .env("XDG_CONFIG_HOME", &self.xdg)
             .env("HOME", &self.fakehome);
+        if let Some(cwd) = cwd {
+            cmd.current_dir(cwd);
+        }
         for (key, value) in extra_env {
             cmd.env(key, value);
         }
         cmd.output().expect("run stor binary")
+    }
+
+    fn run_at_ok(&self, cwd: &Path, args: &[&str], extra_env: &[(&str, &Path)]) -> Output {
+        let out = self.run_at(cwd, args, extra_env);
+        assert!(
+            out.status.success(),
+            "stor {args:?} (cwd={}) should succeed (exit {:?}): stdout={} stderr={}",
+            cwd.display(),
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        out
     }
 
     fn run_ok(&self, args: &[&str], extra_env: &[(&str, &Path)]) -> Output {
@@ -128,23 +153,116 @@ fn help_output_and_exit_code() {
 }
 
 #[test]
-fn defaults_to_home_without_target_flag() {
+fn defaults_to_parent_dir_without_target_flag() {
     let env = TestEnv::new();
-    let tmp_home = env.root.join("tmp_home");
-    fs::create_dir_all(&tmp_home).unwrap();
-    let module = env.module("mod");
+    // parent/dotfiles/mod, invoked from inside dotfiles with no -t: the
+    // default target is `..` (parent/), like GNU Stow — not $HOME.
+    let parent = env.root.join("parent");
+    let dotfiles = parent.join("dotfiles");
+    let module = dotfiles.join("mod");
     env.write(&module.join(".bashrc"), "bashrc\n");
 
-    // No -t: the target must come from the HOME environment variable.
-    let module_arg = module.to_str().unwrap().to_string();
-    env.run_ok(&[&module_arg], &[("HOME", &tmp_home)]);
+    env.run_at_ok(&dotfiles, &["mod"], &[]);
 
-    let deployed = tmp_home.join(".bashrc");
-    assert!(is_symlink(&deployed), "expected symlink at $HOME/.bashrc");
-    assert_eq!(fs::read_link(&deployed).unwrap(), module.join(".bashrc"));
+    let deployed = parent.join(".bashrc");
+    assert!(is_symlink(&deployed), "expected symlink at ../.bashrc");
     assert_eq!(fs::read_to_string(&deployed).unwrap(), "bashrc\n");
-    // The sandbox target (used via -t elsewhere) stays untouched here.
-    assert!(!env.home.join(".bashrc").exists());
+    assert_eq!(
+        fs::canonicalize(&deployed).unwrap(),
+        fs::canonicalize(module.join(".bashrc")).unwrap()
+    );
+    assert!(
+        !dotfiles.join(".bashrc").exists(),
+        "must deploy to the parent directory, not the cwd itself"
+    );
+    assert!(
+        !env.fakehome.join(".bashrc").exists(),
+        "must not deploy to $HOME by default anymore"
+    );
+}
+
+#[test]
+fn global_config_target_tilde_expands_to_home() {
+    let env = TestEnv::new();
+
+    // target = "~"
+    let module = env.module("mod");
+    env.write(&module.join("file.txt"), "tilde");
+    env.write(&env.xdg.join("stor/stor.toml"), "target = \"~\"\n");
+    let module_arg = module.to_str().unwrap().to_string();
+    env.run_ok(&[&module_arg], &[]);
+    let deployed = env.fakehome.join("file.txt");
+    assert!(is_symlink(&deployed), "\"~\" must expand to $HOME");
+    assert_eq!(fs::read_to_string(&deployed).unwrap(), "tilde");
+
+    // target = "~/sub"
+    let sub = env.fakehome.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let module2 = env.module("mod2");
+    env.write(&module2.join("file2.txt"), "tilde-sub");
+    env.write(&env.xdg.join("stor/stor.toml"), "target = \"~/sub\"\n");
+    let module2_arg = module2.to_str().unwrap().to_string();
+    env.run_ok(&[&module2_arg], &[]);
+    let deployed2 = sub.join("file2.txt");
+    assert!(is_symlink(&deployed2), "\"~/sub\" must expand under $HOME");
+    assert_eq!(fs::read_to_string(&deployed2).unwrap(), "tilde-sub");
+    assert!(!env.fakehome.join("file2.txt").exists());
+}
+
+#[test]
+fn project_config_target_overrides_global() {
+    let env = TestEnv::new();
+    let proj_target = env.root.join("proj-target");
+    fs::create_dir_all(&proj_target).unwrap();
+    env.write(&env.xdg.join("stor/stor.toml"), "target = \"~\"\n");
+
+    let module = env.module("mod");
+    env.write(&module.join("file.txt"), "project");
+    env.write(
+        &module.join("stor.toml"),
+        &format!("target = \"{}\"\n", proj_target.display()),
+    );
+
+    let module_arg = module.to_str().unwrap().to_string();
+    env.run_ok(&[&module_arg], &[]);
+
+    assert!(
+        is_symlink(&proj_target.join("file.txt")),
+        "module stor.toml target must win over the global one"
+    );
+    assert!(!env.fakehome.join("file.txt").exists());
+}
+
+#[test]
+fn cli_target_overrides_config_target() {
+    let env = TestEnv::new();
+    let proj_target = env.root.join("proj-target");
+    let cli_target = env.root.join("cli-target");
+    fs::create_dir_all(&proj_target).unwrap();
+    fs::create_dir_all(&cli_target).unwrap();
+    env.write(&env.xdg.join("stor/stor.toml"), "target = \"~\"\n");
+
+    let module = env.module("mod");
+    env.write(&module.join("file.txt"), "cli");
+    env.write(
+        &module.join("stor.toml"),
+        &format!("target = \"{}\"\n", proj_target.display()),
+    );
+
+    let args: Vec<String> = vec![
+        "-t".to_string(),
+        cli_target.to_str().unwrap().to_string(),
+        module.to_str().unwrap().to_string(),
+    ];
+    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    env.run_ok(&arg_refs, &[]);
+
+    assert!(
+        is_symlink(&cli_target.join("file.txt")),
+        "CLI -t must win over stor.toml target"
+    );
+    assert!(!proj_target.join("file.txt").exists());
+    assert!(!env.fakehome.join("file.txt").exists());
 }
 
 #[test]

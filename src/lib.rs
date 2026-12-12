@@ -72,23 +72,28 @@ pub fn run(args: cli::Args) -> Result<()> {
         no_folding: args.no_folding,
     };
 
-    let target_raw: PathBuf = match &args.target_dir {
-        Some(dir) => PathBuf::from(dir),
-        None => home::home_dir().context("cannot determine home directory for default target")?,
+    // CLI -t takes precedence over any configured target; validate it up
+    // front. Without -t, each module's target is resolved in
+    // `deploy_module` from its loaded config, falling back to the parent
+    // directory of the current working directory.
+    let cli_target: Option<PathBuf> = match &args.target_dir {
+        Some(dir) => {
+            let resolved = config::resolve_target_path(Path::new(dir))?;
+            if !resolved.is_dir() {
+                warn!(
+                    "{}",
+                    format!(
+                        "Skip: target {} doesn't exist or is not a directory",
+                        resolved.display()
+                    )
+                    .yellow()
+                );
+                return Ok(());
+            }
+            Some(resolved)
+        }
+        None => None,
     };
-    if !target_raw.is_dir() {
-        warn!(
-            "{}",
-            format!(
-                "Skip: target {} doesn't exist or is not a directory",
-                target_raw.display()
-            )
-            .yellow()
-        );
-        return Ok(());
-    }
-    let target = std::path::absolute(&target_raw)
-        .with_context(|| format!("cannot absolutize target {}", target_raw.display()))?;
 
     let mut first_error: Option<anyhow::Error> = None;
     let note_error = |err: anyhow::Error, slot: &mut Option<anyhow::Error>| {
@@ -110,7 +115,13 @@ pub fn run(args: cli::Args) -> Result<()> {
             );
             continue;
         }
-        let result = deploy_module(&module_raw, &target, &args.ignore, mode, &opts);
+        let result = deploy_module(
+            &module_raw,
+            cli_target.as_deref(),
+            &args.ignore,
+            mode,
+            &opts,
+        );
         if let Err(err) = result {
             note_error(err, &mut first_error);
         }
@@ -131,7 +142,7 @@ pub fn run(args: cli::Args) -> Result<()> {
 
 fn deploy_module(
     module_raw: &Path,
-    target: &Path,
+    cli_target: Option<&Path>,
     cli_ignore: &[String],
     mode: Mode,
     opts: &Options,
@@ -139,6 +150,39 @@ fn deploy_module(
     let module = std::path::absolute(module_raw)
         .with_context(|| format!("cannot absolutize module {}", module_raw.display()))?;
     let config = Config::load(&module, cli_ignore)?;
+    // Target priority: CLI -t > project stor.toml > global stor.toml
+    // (already merged into `config.target`) > parent of the cwd (`..`).
+    let target: PathBuf = match cli_target {
+        Some(cli_target) => cli_target.to_path_buf(),
+        None => {
+            let configured = config.target.as_deref().filter(|s| !s.is_empty());
+            let resolved = match configured {
+                Some(raw) => config::resolve_target_path(Path::new(raw))?,
+                None => {
+                    let cwd = std::env::current_dir()
+                        .context("cannot determine current working directory for default target")?;
+                    let parent = cwd.parent().unwrap_or(&cwd);
+                    config::resolve_target_path(parent)?
+                }
+            };
+            if !resolved.is_dir() {
+                warn!(
+                    "{}",
+                    format!(
+                        "Skip: target {} doesn't exist or is not a directory",
+                        resolved.display()
+                    )
+                    .yellow()
+                );
+                return Ok(());
+            }
+            resolved
+        }
+    };
+    debug!(
+        "{}",
+        format!("target: {}", target.display()).truecolor(150, 150, 150)
+    );
     debug!(
         "{}",
         format!("ignore: {:?}", config.ignore).truecolor(150, 150, 150)
@@ -150,22 +194,22 @@ fn deploy_module(
 
     match mode {
         Mode::Stow => {
-            let plan = plan::plan_stow(&module, target, &config, opts, &HashSet::new())?;
+            let plan = plan::plan_stow(&module, &target, &config, opts, &HashSet::new())?;
             log_warnings(&plan.warnings);
-            exec::execute(&plan, target, opts)?;
+            exec::execute(&plan, &target, opts)?;
         }
         Mode::Unstow => {
-            let plan = plan::plan_unstow(&module, target, &config, opts)?;
+            let plan = plan::plan_unstow(&module, &target, &config, opts)?;
             log_warnings(&plan.warnings);
-            exec::execute(&plan, target, opts)?;
+            exec::execute(&plan, &target, opts)?;
         }
         Mode::Prune => {
-            let plan = plan::plan_prune(&module, target, &config)?;
+            let plan = plan::plan_prune(&module, &target, &config)?;
             log_warnings(&plan.warnings);
-            exec::execute(&plan, target, opts)?;
+            exec::execute(&plan, &target, opts)?;
         }
         Mode::Restow => {
-            let unstow_plan = plan::plan_unstow(&module, target, &config, opts)?;
+            let unstow_plan = plan::plan_unstow(&module, &target, &config, opts)?;
             if opts.simulate {
                 // Zero filesystem writes: feed the paths the unstow plan
                 // would remove into the stow planner as virtually removed.
@@ -180,7 +224,7 @@ fn deploy_module(
                         _ => {}
                     }
                 }
-                let stow_plan = plan::plan_stow(&module, target, &config, opts, &virtual_removed)?;
+                let stow_plan = plan::plan_stow(&module, &target, &config, opts, &virtual_removed)?;
                 log_warnings(&unstow_plan.warnings);
                 log_warnings(&stow_plan.warnings);
                 let mut actions = unstow_plan.actions;
@@ -189,13 +233,13 @@ fn deploy_module(
                     actions,
                     warnings: Vec::new(),
                 };
-                exec::execute(&merged, target, opts)?;
+                exec::execute(&merged, &target, opts)?;
             } else {
                 log_warnings(&unstow_plan.warnings);
-                exec::execute(&unstow_plan, target, opts)?;
-                let stow_plan = plan::plan_stow(&module, target, &config, opts, &HashSet::new())?;
+                exec::execute(&unstow_plan, &target, opts)?;
+                let stow_plan = plan::plan_stow(&module, &target, &config, opts, &HashSet::new())?;
                 log_warnings(&stow_plan.warnings);
-                exec::execute(&stow_plan, target, opts)?;
+                exec::execute(&stow_plan, &target, opts)?;
             }
         }
     }
