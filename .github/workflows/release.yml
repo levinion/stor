@@ -1,0 +1,257 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            suffix: linux-x86_64
+          - os: macos-15
+            target: aarch64-apple-darwin
+            suffix: macos-arm64
+          - os: macos-15
+            target: x86_64-apple-darwin
+            suffix: macos-x86_64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install x86_64 macOS target
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: rustup target add x86_64-apple-darwin
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package
+        id: package
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          case "${{ matrix.target }}" in
+            x86_64-unknown-linux-gnu) ARCHIVE="stor-${VERSION}-linux-x86_64.tar.gz" ;;
+            aarch64-apple-darwin) ARCHIVE="stor-${VERSION}-macos-arm64.tar.gz" ;;
+            x86_64-apple-darwin) ARCHIVE="stor-${VERSION}-macos-x86_64.tar.gz" ;;
+            *) echo "unknown target: ${{ matrix.target }}" >&2; exit 1 ;;
+          esac
+          STAGE="$(mktemp -d)"
+          mkdir -p "$STAGE/completions/zsh" dist
+          cp "target/${{ matrix.target }}/release/stor" "$STAGE/stor"
+          chmod +x "$STAGE/stor"
+          cp completions/zsh/_stor "$STAGE/completions/zsh/_stor"
+          cp LICENSE README.md "$STAGE/"
+          tar -czf "dist/$ARCHIVE" -C "$STAGE" stor completions LICENSE README.md
+          if command -v sha256sum >/dev/null 2>&1; then
+            SHA256="$(sha256sum "dist/$ARCHIVE" | awk '{print $1}')"
+          else
+            SHA256="$(shasum -a 256 "dist/$ARCHIVE" | awk '{print $1}')"
+          fi
+          {
+            echo "version=$VERSION"
+            echo "sha256=$SHA256"
+            echo "asset_path=dist/$ARCHIVE"
+          } >> "$GITHUB_OUTPUT"
+          echo "Built $ARCHIVE sha256=$SHA256"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stor-${{ matrix.suffix }}
+          path: dist/*.tar.gz
+
+  publish-release:
+    needs: [build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: stor-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          cd dist
+          for archive in stor-*.tar.gz; do
+            sha256sum "$archive" > "$archive.sha256"
+          done
+          ls -l
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: stor ${{ github.ref_name }}
+          files: |
+            dist/*.tar.gz
+            dist/*.sha256
+          generate_release_notes: true
+
+  sync-metadata:
+    needs: [build, publish-release]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: stor-*
+          path: dist
+          merge-multiple: true
+
+      - name: Update Homebrew Formula and AUR PKGBUILD
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          export VERSION
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import pathlib
+          import re
+
+          version = os.environ["VERSION"]
+
+          def sha256_of(path):
+              digest = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              return digest.hexdigest()
+
+          shas = {}
+          for suffix in ["macos-arm64", "macos-x86_64", "linux-x86_64"]:
+              archive = pathlib.Path("dist") / f"stor-{version}-{suffix}.tar.gz"
+              shas[suffix] = sha256_of(archive)
+
+          # Homebrew formula: version line plus the sha256 following each
+          # platform url (urls interpolate #{version}, so only the sha256
+          # lines need per-platform replacement).
+          formula = pathlib.Path("Formula/stor.rb")
+          text = formula.read_text()
+          text, n = re.subn(r'^  version "[^"]+"$', f'  version "{version}"', text, count=1, flags=re.M)
+          assert n == 1, "formula version line not found"
+          for suffix, sha in shas.items():
+              pattern = re.compile(
+                  r'(stor-[^"\n]*-' + re.escape(suffix) + r'\.tar\.gz"\s*\n(\s*)sha256 ")[0-9a-f]{64}(")'
+              )
+              text, n = pattern.subn(lambda m: m.group(1) + sha + m.group(3), text, count=1)
+              assert n == 1, f"formula sha256 for {suffix} not found"
+          formula.write_text(text)
+
+          # AUR stor-bin PKGBUILD: pkgver/pkgrel and the x86_64 checksum.
+          pkg = pathlib.Path("packaging/aur/stor-bin/PKGBUILD")
+          text = pkg.read_text()
+          text = re.sub(r'^pkgver=.*$', f'pkgver={version}', text, count=1, flags=re.M)
+          text = re.sub(r'^pkgrel=.*$', 'pkgrel=1', text, count=1, flags=re.M)
+          text, n = re.subn(
+              r"^sha256sums_x86_64=\('.*'\)$",
+              f"sha256sums_x86_64=('{shas['linux-x86_64']}')",
+              text,
+              count=1,
+              flags=re.M,
+          )
+          assert n == 1, "PKGBUILD sha256sums_x86_64 not found"
+          pkg.write_text(text)
+          PY
+
+      - name: Commit and push metadata
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Formula/stor.rb packaging/aur/stor-bin/PKGBUILD
+          if git diff --cached --quiet; then
+            echo "Formula and AUR metadata are already current."
+          else
+            git commit -m "chore: sync formula and AUR metadata for v${VERSION} [skip ci]"
+            git push origin main
+          fi
+
+  publish-aur-bin:
+    needs: [build, publish-release, sync-metadata]
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    env:
+      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+    steps:
+      - name: Check AUR credentials
+        id: aur
+        run: |
+          if [ -z "${AUR_SSH_PRIVATE_KEY:-}" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "AUR_SSH_PRIVATE_KEY is not configured; skipping AUR publish."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install AUR tools
+        if: steps.aur.outputs.enabled == 'true'
+        run: pacman -Sy --noconfirm --needed --disable-sandbox git openssh
+
+      - name: Checkout main
+        if: steps.aur.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Generate .SRCINFO
+        if: steps.aur.outputs.enabled == 'true'
+        run: |
+          id -u builder >/dev/null 2>&1 || useradd -m builder
+          rm -rf /tmp/aur-build
+          mkdir -p /tmp/aur-build
+          cp packaging/aur/stor-bin/PKGBUILD /tmp/aur-build/PKGBUILD
+          chown -R builder:builder /tmp/aur-build
+          su - builder -c 'cd /tmp/aur-build && makepkg --printsrcinfo > .SRCINFO'
+          cp /tmp/aur-build/.SRCINFO packaging/aur/stor-bin/.SRCINFO
+
+      - name: Publish to AUR
+        if: steps.aur.outputs.enabled == 'true'
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          if [ -z "${AUR_SSH_PRIVATE_KEY:-}" ]; then
+            echo "AUR_SSH_PRIVATE_KEY is not configured; skipping AUR publish."
+            exit 0
+          fi
+          SSH_DIR="/tmp/aur-ssh"
+          rm -rf "$SSH_DIR"
+          install -d -m 700 "$SSH_DIR"
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$SSH_DIR/id_ed25519"
+          chmod 600 "$SSH_DIR/id_ed25519"
+          printf '%s\n' 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' > "$SSH_DIR/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $SSH_DIR/id_ed25519 -o IdentitiesOnly=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=$SSH_DIR/known_hosts -o StrictHostKeyChecking=yes"
+          rm -rf /tmp/aur-stor-bin
+          git clone ssh://aur@aur.archlinux.org/stor-bin.git /tmp/aur-stor-bin
+          cp packaging/aur/stor-bin/PKGBUILD /tmp/aur-stor-bin/PKGBUILD
+          cp packaging/aur/stor-bin/.SRCINFO /tmp/aur-stor-bin/.SRCINFO
+          cd /tmp/aur-stor-bin
+          git config user.name "levinion"
+          git config user.email "levinnion@gmail.com"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR metadata is already current."
+            exit 0
+          fi
+          git commit -m "chore: release v${GITHUB_REF_NAME#v}"
+          git push origin HEAD:master

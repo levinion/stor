@@ -1,0 +1,81 @@
+name: AUR (stor-git)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - packaging/aur/stor-git/PKGBUILD
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish-aur-git:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    env:
+      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+    steps:
+      - name: Check AUR credentials
+        id: aur
+        run: |
+          if [ -z "${AUR_SSH_PRIVATE_KEY:-}" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "AUR_SSH_PRIVATE_KEY is not configured; skipping AUR publish."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install AUR tools
+        if: steps.aur.outputs.enabled == 'true'
+        run: pacman -Sy --noconfirm --needed --disable-sandbox git openssh
+
+      - name: Checkout main
+        if: steps.aur.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Generate .SRCINFO
+        if: steps.aur.outputs.enabled == 'true'
+        run: |
+          id -u builder >/dev/null 2>&1 || useradd -m builder
+          rm -rf /tmp/aur-build
+          mkdir -p /tmp/aur-build
+          cp packaging/aur/stor-git/PKGBUILD /tmp/aur-build/PKGBUILD
+          chown -R builder:builder /tmp/aur-build
+          su - builder -c 'cd /tmp/aur-build && makepkg --printsrcinfo > .SRCINFO'
+          cp /tmp/aur-build/.SRCINFO packaging/aur/stor-git/.SRCINFO
+
+      - name: Publish to AUR
+        if: steps.aur.outputs.enabled == 'true'
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          if [ -z "${AUR_SSH_PRIVATE_KEY:-}" ]; then
+            echo "AUR_SSH_PRIVATE_KEY is not configured; skipping AUR publish."
+            exit 0
+          fi
+          SSH_DIR="/tmp/aur-ssh"
+          rm -rf "$SSH_DIR"
+          install -d -m 700 "$SSH_DIR"
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$SSH_DIR/id_ed25519"
+          chmod 600 "$SSH_DIR/id_ed25519"
+          printf '%s\n' 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' > "$SSH_DIR/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $SSH_DIR/id_ed25519 -o IdentitiesOnly=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=$SSH_DIR/known_hosts -o StrictHostKeyChecking=yes"
+          rm -rf /tmp/aur-stor-git
+          git clone ssh://aur@aur.archlinux.org/stor-git.git /tmp/aur-stor-git
+          cp packaging/aur/stor-git/PKGBUILD /tmp/aur-stor-git/PKGBUILD
+          cp packaging/aur/stor-git/.SRCINFO /tmp/aur-stor-git/.SRCINFO
+          cd /tmp/aur-stor-git
+          git config user.name "levinion"
+          git config user.email "levinnion@gmail.com"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR metadata is already current."
+            exit 0
+          fi
+          git commit -m "chore: update stor-git"
+          git push origin HEAD:master
