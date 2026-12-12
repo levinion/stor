@@ -1,25 +1,25 @@
 class Stor < Formula
   desc "A simpler GNU Stow alternative in Rust"
   homepage "https://github.com/levinion/stor"
-  version "0.5.0"
+  version "0.6.0"
   license "GPL-3.0-only"
 
   on_macos do
     on_arm do
       url "https://github.com/levinion/stor/releases/download/v#{version}/stor-#{version}-macos-arm64.tar.gz"
-      sha256 "5ded5711cd6a935ebe9769737b20e8e59828af47dbef166cc0d62ec6a1236a54"
+      sha256 "93335db313c1467ca02564e00ff714961923295a6710ec0f31d1edab588534e4"
     end
 
     on_intel do
       url "https://github.com/levinion/stor/releases/download/v#{version}/stor-#{version}-macos-x86_64.tar.gz"
-      sha256 "d570ab191c2452245a5bccbb2807cf82ba5aa2d9683d7a189c5c5330f3d70210"
+      sha256 "2825ef45a4e39d7a601cc89a0d1f7b57e16be9cfe4210fc18a217046324bfb0b"
     end
   end
 
   on_linux do
     on_intel do
       url "https://github.com/levinion/stor/releases/download/v#{version}/stor-#{version}-linux-x86_64.tar.gz"
-      sha256 "a1a3737694c527422de2e33e3b817143ecb270b32ce8af793546f892ea6faa44"
+      sha256 "6298fade8b16d3b6ded95dae2b0cf4e000e5e7eec75ca62551a338142155644d"
     end
   end
 
